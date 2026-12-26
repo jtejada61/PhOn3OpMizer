@@ -1,0 +1,44 @@
+name: Build PhOn3OpMizer APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip starter project
+        run: |
+          mkdir -p build_src
+          unzip -o PhOn3OpMizer-Android-Starter.zip -d build_src
+          PROJECT_DIR=$(dirname "$(find build_src -name settings.gradle.kts | head -n 1)")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Verify zero INTERNET permission
+        run: |
+          if grep -q 'android.permission.INTERNET' "$PROJECT_DIR/app/src/main/AndroidManifest.xml"; then
+            echo "ERROR: INTERNET permission found!"
+            exit 1
+          fi
+
+      - name: Run tests & build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhOn3OpMizer-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
