@@ -29,10 +29,17 @@ jobs:
 
       - name: Verify zero INTERNET permission
         run: |
-          if grep -q 'android.permission.INTERNET' "$PROJECT_DIR/app/src/main/AndroidManifest.xml"; then
-            echo "ERROR: INTERNET permission found!"
-            exit 1
-          fi
+          python3 -c "
+          import xml.etree.ElementTree as ET, sys
+          root = ET.parse('$PROJECT_DIR/app/src/main/AndroidManifest.xml').getroot()
+          ns = '{http://schemas.android.com/apk/res/android}name'
+          perms = [el.attrib.get(ns, '') for el in root.findall('uses-permission')]
+          print('Active permissions:', perms)
+          if 'android.permission.INTERNET' in perms:
+              sys.exit('ERROR: INTERNET permission actually active!')
+          print('OK: Zero INTERNET permission confirmed.')
+          "
+
 
       - name: Run tests & build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
