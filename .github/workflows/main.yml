@@ -34,7 +34,7 @@ jobs:
           import xml.etree.ElementTree as ET, sys
           root = ET.parse('$PROJECT_DIR/app/src/main/AndroidManifest.xml').getroot()
           ns = '{http://schemas.android.com/apk/res/android}name'
-          perms = [el.attrib.get(ns, '') for el in root.findall('uses-permission')]
+          perms = [el.attrib.get(ns, '') for el in root.findall('uses-permission') if el.attrib.get('{http://schemas.android.com/tools}node') != 'remove']
           print('Active permissions:', perms)
           if 'android.permission.INTERNET' in perms:
               sys.exit('ERROR: INTERNET permission actually active!')
