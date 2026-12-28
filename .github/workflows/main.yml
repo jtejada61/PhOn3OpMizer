@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,7 +18,6 @@ jobs:
         run: |
           mkdir -p build_src
           unzip -o "$(ls -t *.zip | head -n 1)" -d build_src
-
           PROJECT_DIR=$(dirname "$(find build_src -name settings.gradle.kts | head -n 1)")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
@@ -30,23 +32,87 @@ jobs:
 
       - name: Verify zero INTERNET permission
         run: |
-          python3 -c "
-          import xml.etree.ElementTree as ET, sys
-          root = ET.parse('$PROJECT_DIR/app/src/main/AndroidManifest.xml').getroot()
-          ns = '{http://schemas.android.com/apk/res/android}name'
-          perms = [el.attrib.get(ns, '') for el in root.findall('uses-permission') if el.attrib.get('{http://schemas.android.com/tools}node') != 'remove']
+          python3 - << 'PYEOF'
+          import os, sys, xml.etree.ElementTree as ET
+          manifest = os.path.join(os.environ['PROJECT_DIR'], 'app/src/main/AndroidManifest.xml')
+          root = ET.parse(manifest).getroot()
+          android_ns = '{http://schemas.android.com/apk/res/android}name'
+          tools_ns = '{http://schemas.android.com/tools}node'
+          perms = [
+              el.attrib.get(android_ns, '')
+              for el in root.findall('uses-permission')
+              if el.attrib.get(tools_ns) != 'remove'
+          ]
+          removed = [
+              el.attrib.get(android_ns, '')
+              for el in root.findall('uses-permission')
+              if el.attrib.get(tools_ns) == 'remove'
+          ]
           print('Active permissions:', perms)
-          if 'android.permission.INTERNET' in perms:
-              sys.exit('ERROR: INTERNET permission actually active!')
-          print('OK: Zero INTERNET permission confirmed.')
-          "
-
+          print('Removed via tools:node=remove:', removed)
+          for forbidden in ('android.permission.INTERNET', 'android.permission.ACCESS_NETWORK_STATE'):
+              if forbidden in perms:
+                  sys.exit(f'ERROR: {forbidden} permission is active!')
+          print('OK: Zero INTERNET / ACCESS_NETWORK_STATE permission confirmed.')
+          PYEOF
 
       - name: Run tests & build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
 
+      - name: Sign APK with permanent keystore (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Signing secrets not fully configured; keeping default debug signature."
+            exit 0
+          fi
+          APK_PATH="${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found in $BUILD_TOOLS_DIR"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/upload.jks"
+          if [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -f -p 4 "$APK_PATH" "$RUNNER_TEMP/aligned.apk"
+            mv "$RUNNER_TEMP/aligned.apk" "$APK_PATH"
+          fi
+          "$APKSIGNER" sign             --ks "$RUNNER_TEMP/upload.jks"             --ks-pass env:KEYSTORE_PASSWORD             --ks-key-alias "$KEY_ALIAS"             --key-pass env:KEY_PASSWORD             --out "$APK_PATH"             "$APK_PATH"
+          "$APKSIGNER" verify --print-certs "$APK_PATH"
+          echo "OK: Signed and verified app-debug.apk with permanent keystore."
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/aligned.apk"
+
+      - name: Verify zero INTERNET permission in compiled APK
+        run: |
+          python3 - << 'PYEOF'
+          import glob, os, shutil, subprocess, sys
+          apk = os.path.join(os.environ['PROJECT_DIR'], 'app/build/outputs/apk/debug/app-debug.apk')
+          sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+          cands = sorted(glob.glob(f'{sdk}/build-tools/*/aapt2'))
+          aapt2 = cands[-1] if cands else shutil.which('aapt2')
+          if aapt2 and os.path.exists(apk):
+              out = subprocess.check_output([aapt2, 'dump', 'permissions', apk], text=True)
+              print(out.strip())
+              for forbidden in ('android.permission.INTERNET', 'android.permission.ACCESS_NETWORK_STATE'):
+                  if forbidden in out:
+                      sys.exit(f'ERROR: Compiled APK contains {forbidden}!')
+              print('OK: Compiled APK verified offline.')
+          PYEOF
+
       - uses: actions/upload-artifact@v4
         with:
           name: PhOn3OpMizer-debug-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
